@@ -143,6 +143,46 @@
           }
         }
       ]
+    },
+    {
+      "name": "dsh-media-mcp",
+      "title": "dsh-media-mcp",
+      "description": "Let any agent watch online media — Bilibili, Douyin, Xiaohongshu (RedNote) and every yt-dlp site. Subtitles first, local Whisper otherwise; transcripts, frames and search. Works as a dsh plugin and as a stdio MCP server for Claude Code / Gemini CLI / Codex.",
+      "author": "Yanming41",
+      "repository": {
+        "url": "https://github.com/Yanming41/dsh-plugins",
+        "directory": "packages/dsh-media-mcp"
+      },
+      "metadata": {
+        "keywords": [
+          "dsh",
+          "dsh-plugin",
+          "deepseek-harness",
+          "mcp",
+          "video",
+          "media",
+          "bilibili",
+          "douyin",
+          "xiaohongshu",
+          "rednote",
+          "yt-dlp",
+          "whisper",
+          "transcript",
+          "agent"
+        ]
+      },
+      "versions": [
+        {
+          "version": "0.1.0",
+          "publishTimestamp": 1796550150,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/Yanming41/dsh-plugins",
+            "commit": "4de31a23a95d8acb196533a2922da597fe57cf47",
+            "path": "packages/dsh-media-mcp"
+          }
+        }
+      ]
     }
   ]
 }
