@@ -1,0 +1,4 @@
+# dsh-media-mcp bundle patch
+- insert:
+    - id: dsh-media-mcp
+      name: dsh-media-mcp

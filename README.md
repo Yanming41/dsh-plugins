@@ -8,6 +8,7 @@
 | [`dsh-plugin-persistent-agents`](packages/persistent-agents) | 常驻 Claude Code / Codex 会话服务：续接、人工审批、中断、工具调用进度 |
 | [`dsh-plugin-secret-vault`](packages/secret-vault) | 加密密钥保险柜：模型只按引用使用密钥、看不到明文；一次性链接从手机/Mac 填写 |
 | [`dsh-plugin-secret-guard`](packages/secret-guard) | 密钥泄漏守卫：进日志、上下文、系统提示词、遥测、对外消息前打码 |
+| [`dsh-media-mcp`](packages/dsh-media-mcp) | 媒体观看插件 / MCP 服务 / CLI：B 站、抖音、小红书图文与 yt-dlp 站点，字幕优先、本地 Whisper 转写、繁转简、关键帧与检索 |
 
 ## 安装
 

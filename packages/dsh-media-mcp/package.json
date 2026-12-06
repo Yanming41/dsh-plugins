@@ -1,0 +1,79 @@
+{
+  "name": "dsh-media-mcp",
+  "version": "0.1.0",
+  "description": "Let any agent watch online media — Bilibili, Douyin, Xiaohongshu (RedNote) and every yt-dlp site. Subtitles first, local Whisper otherwise; transcripts, frames and search. Works as a dsh plugin and as a stdio MCP server for Claude Code / Gemini CLI / Codex.",
+  "type": "module",
+  "main": "index.mjs",
+  "bin": {
+    "media-mcp": "bin/media-mcp.mjs",
+    "dsh-media-mcp": "bin/media-mcp.mjs"
+  },
+  "exports": {
+    ".": "./index.mjs",
+    "./core": "./lib/core.mjs",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "files": [
+    "index.mjs",
+    "lib/",
+    "bin/",
+    "skills/",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "mcp",
+    "video",
+    "media",
+    "bilibili",
+    "douyin",
+    "xiaohongshu",
+    "rednote",
+    "yt-dlp",
+    "whisper",
+    "transcript",
+    "agent"
+  ],
+  "license": "MIT",
+  "author": "Yanming41",
+  "homepage": "https://github.com/Yanming41/dsh-plugins/tree/main/packages/dsh-media-mcp#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Yanming41/dsh-plugins.git",
+    "directory": "packages/dsh-media-mcp"
+  },
+  "bugs": {
+    "url": "https://github.com/Yanming41/dsh-plugins/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh": ">=0.2.0-rc.1 <0.3.0-0",
+    "@deepseek-ai/schemastery": "~3.18.5"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  },
+  "dependencies": {
+    "opencc-js": "^1.4.2"
+  }
+}
