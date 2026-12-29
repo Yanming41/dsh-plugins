@@ -55,7 +55,7 @@ Transcription runs inside video2agent (faster-whisper). To route it through your
 `video2agent.text.transcribe_with_faster_whisper` with a Python import hook or point `MEDIA_MCP_VIDEO2AGENT` at a wrapper script.
 
 ## Limits
-- Xiaohongshu image/text notes work anonymously via share links containing `xsec_token` (`media_note` or `media_ingest`), returning body text, tags, top comments, and downloaded images (`kind: "note"`). Bare `/explore/<id>` links without `xsec_token` require either `MEDIA_MCP_COOKIES_XIAOHONGSHU` or `MEDIA_MCP_XHS_CDP`.
+- Xiaohongshu video and image/text notes both work anonymously via share links containing `xsec_token` (`media_ingest` downloads video notes straight from mobile SSR `mediaV2`/`og:video` streams without login, falling back to `yt-dlp`; `media_note` returns text, tags, top comments, and downloaded images). Bare `/explore/<id>` links without `xsec_token` require either `MEDIA_MCP_COOKIES_XIAOHONGSHU` or `MEDIA_MCP_XHS_CDP`.
 - Douyin image notes are not supported yet.
 - Live streams are not supported.
 - Respect each platform's terms of service; this tool is for personal research and accessibility.

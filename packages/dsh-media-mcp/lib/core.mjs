@@ -132,7 +132,7 @@ async function ytdlpDownload(c, url, platform) {
 }
 
 let _t2s;
-const SKIP_KEYS = /^(path|file|files|images|source|url|uri|resolved|video_id|note_id|id|frame|sheet)$/i;
+const SKIP_KEYS = /^(path|file|files|images|source|url|video_url|uri|resolved|video_id|note_id|id|frame|sheet)$/i;
 // Deep-convert user-facing text to Simplified Chinese; paths/ids/urls are left untouched.
 export function simp(c, v, key = '') {
   if (!c.t2s || SKIP_KEYS.test(key)) return v;
@@ -273,6 +273,66 @@ async function xhsNoteFromCdp(cdpBase, url) {
   }
 }
 
+/** Extract direct mp4 URL and audio metadata from a Xiaohongshu video note (mediaV2 / media.stream / og:video). */
+export function extractXhsVideoInfo(note, html = '') {
+  const pickStream = (streamObj) => {
+    if (!streamObj || typeof streamObj !== 'object') return null;
+    for (const codec of ['h264', 'h265', 'av1']) {
+      const list = streamObj[codec];
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        const u = item?.master_url ?? item?.masterUrl ?? item?.backup_urls?.[0] ?? item?.backupUrls?.[0];
+        if (u) return { url: String(u).replace(/^http:\/\//i, 'https://'), durationMs: Number(item?.duration) || undefined };
+      }
+    }
+    return null;
+  };
+  let found = null;
+  let durationSec, hasHumanVoice;
+  const mv2Raw = note?.video?.mediaV2;
+  if (mv2Raw) {
+    try {
+      const mv2 = typeof mv2Raw === 'string' ? JSON.parse(mv2Raw) : mv2Raw;
+      found = pickStream(mv2?.stream);
+      const dur = Number(mv2?.video?.duration);
+      if (dur > 0) durationSec = dur;
+      const hv = mv2?.video?.opaque1?.hasHumanVoice;
+      if (hv === 'true' || hv === true) hasHumanVoice = true;
+      else if (hv === 'false' || hv === false) hasHumanVoice = false;
+    } catch { /* ignore malformed mediaV2 */ }
+  }
+  if (!found && note?.video?.media?.stream) found = pickStream(note.video.media.stream);
+  if (!found && html) {
+    const og = String(html).match(/<meta[^>]+(?:property|name)=["']og:video(?::url)?["'][^>]+content=["']([^"']+)["']/i)
+      ?? String(html).match(/<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']og:video(?::url)?["']/i);
+    if (og?.[1]) found = { url: og[1].replace(/&amp;/g, '&').replace(/^http:\/\//i, 'https://') };
+  }
+  if (!found?.url) return null;
+  if (!durationSec && Number(note?.video?.capa?.duration) > 0) durationSec = Number(note.video.capa.duration);
+  else if (!durationSec && found.durationMs) durationSec = Math.round(found.durationMs / 1000);
+  return { url: found.url, durationSec, hasHumanVoice };
+}
+
+async function downloadDirectVideo(c, videoUrl, noteId) {
+  const dir = path.join(c.cacheDir, 'media');
+  mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `xhs_${noteId}.mp4`);
+  try {
+    const res = await fetch(videoUrl, {
+      headers: { 'user-agent': MOBILE_UA, referer: 'https://www.xiaohongshu.com/' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(c.ingestTimeoutMin * 60_000),
+    });
+    if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+    const ct = res.headers.get('content-type') || '';
+    if (/text\/html/i.test(ct)) return { ok: false, error: `unexpected content-type ${ct}` };
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < 1024) return { ok: false, error: `video too small (${buf.length} bytes)` };
+    writeFileSync(file, buf);
+    return { ok: true, file };
+  } catch (e) { return { ok: false, error: String(e?.message || e) }; }
+}
+
 /** Xiaohongshu note reader: mobile public SSR page first, optional logged-in CDP fallback. Saves markdown, JSON metadata, and images. */
 export async function xhsNote(c, input, { force = false, comments = true, maxComments = c.xhsMaxComments } = {}) {
   const url = extractUrl(input);
@@ -289,12 +349,13 @@ export async function xhsNote(c, input, { force = false, comments = true, maxCom
   const headers = { 'user-agent': MOBILE_UA, 'accept-language': 'zh-CN,zh;q=0.9' };
   if (c.cookies.xiaohongshu) headers.cookie = netscapeToHeader(c.cookies.xiaohongshu);
   let resolved = url;
+  let html = '';
   let parsed = null;
   let fetchErr = null;
   try {
     const res = await fetch(url, { headers, redirect: 'follow', signal: AbortSignal.timeout(30_000) });
     resolved = res.url;
-    const html = await res.text();
+    html = await res.text();
     parsed = parseXhsState(html);
   } catch (e) { fetchErr = String(e?.message || e); }
 
@@ -320,7 +381,12 @@ export async function xhsNote(c, input, { force = false, comments = true, maxCom
   const { note: n, comments: rawComments } = parsed;
   const parsedComments = formatXhsComments(rawComments, Math.max(0, Number(maxComments ?? c.xhsMaxComments) || 0));
   if (n.type === 'video') {
-    const out = { ok: true, kind: 'video', platform: 'xiaohongshu', resolved, title: n.title, author: n.user?.nickname ?? n.user?.nickName, desc: n.desc };
+    const vInfo = extractXhsVideoInfo(n, html);
+    const id = String(n.noteId ?? extractXhsNoteId(resolved) ?? extractXhsNoteId(url) ?? Date.now());
+    const out = { ok: true, kind: 'video', platform: 'xiaohongshu', note_id: id, resolved, title: n.title, author: n.user?.nickname ?? n.user?.nickName, desc: n.desc };
+    if (vInfo?.url) out.video_url = vInfo.url;
+    if (vInfo?.durationSec !== undefined) out.duration_sec = vInfo.durationSec;
+    if (vInfo?.hasHumanVoice !== undefined) out.has_human_voice = vInfo.hasHumanVoice;
     if (comments && parsedComments.length) out.comments = parsedComments;
     return simp(c, out);
   }
@@ -387,15 +453,27 @@ export async function ingest(c, input, { force = false, digestChars = 4000 } = {
   let source = url, extra = [];
   if (c.cookies[platform]) extra.push('--cookies', c.cookies[platform]);
   let dlUrl = url;
+  let res, downloaded, xhsMeta = null;
   if (platform === 'xiaohongshu') {
-    // image/text notes are read straight from the page (cached); video notes continue to yt-dlp with the resolved URL
+    // image/text notes return directly (cached); video notes try direct mp4 from mobile SSR first, then yt-dlp
     const note = await xhsNote(c, url, { force });
     if (note.ok && note.kind === 'note') return note;
-    if (note.resolved) dlUrl = note.resolved;
+    if (note.ok && note.kind === 'video') {
+      xhsMeta = note;
+      if (note.resolved) dlUrl = note.resolved;
+      if (note.video_url) {
+        const dl = await downloadDirectVideo(c, note.video_url, note.note_id || Date.now());
+        if (dl.ok) {
+          source = dl.file; downloaded = { ok: true, file: dl.file, title: note.title };
+          res = await v2a(c, ['ingest', source, ...(force ? ['--force'] : [])], { timeoutMs: c.ingestTimeoutMin * 60_000 });
+        }
+      }
+    } else if (note.resolved) {
+      dlUrl = note.resolved;
+    }
   }
   // video2agent fetches Bilibili/Douyin itself (incl. platform subtitles); everything else goes through yt-dlp first.
-  let res, downloaded;
-  if (platform === 'bilibili' || platform === 'douyin' || platform === 'local') {
+  if (!res?.ok && (platform === 'bilibili' || platform === 'douyin' || platform === 'local')) {
     res = await v2a(c, ['ingest', source, ...extra, ...(force ? ['--force'] : [])], { timeoutMs: c.ingestTimeoutMin * 60_000 });
   }
   if (!res?.ok && platform !== 'local') {
@@ -409,6 +487,12 @@ export async function ingest(c, input, { force = false, digestChars = 4000 } = {
   if (!id) return { ok: false, error: { code: 'E_NO_ID', message: 'ingest succeeded but returned no video_id' }, raw: res };
   st.urls[url] = id; saveState(c, st);
   const meta = downloaded ? { title: downloaded.title, source: url } : {};
+  if (xhsMeta) {
+    if (xhsMeta.author) meta.uploader = xhsMeta.author;
+    if (xhsMeta.desc) meta.desc = xhsMeta.desc;
+    if (xhsMeta.comments?.length) meta.comments = xhsMeta.comments;
+    if (xhsMeta.has_human_voice === false) meta.hint = 'No human voice detected in this video — call media_frames to inspect the visuals.';
+  }
   return { ok: true, cached: false, platform, video_id: id, ...(await digest(c, id, digestChars)), ...meta };
 }
 

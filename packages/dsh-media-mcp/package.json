@@ -1,6 +1,6 @@
 {
   "name": "dsh-media-mcp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Let any agent watch online media — Bilibili, Douyin, Xiaohongshu (RedNote) and every yt-dlp site. Subtitles first, local Whisper otherwise; transcripts, frames and search. Works as a dsh plugin and as a stdio MCP server for Claude Code / Gemini CLI / Codex.",
   "type": "module",
   "main": "index.mjs",
