@@ -173,6 +173,16 @@
       },
       "versions": [
         {
+          "version": "0.2.0",
+          "publishTimestamp": 1798577505,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/Yanming41/dsh-plugins",
+            "commit": "4072ec37c2ee123cdb5925273b1f26dad5bcd583",
+            "path": "packages/dsh-media-mcp"
+          }
+        },
+        {
           "version": "0.1.0",
           "publishTimestamp": 1796550150,
           "source": {
