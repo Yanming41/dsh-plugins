@@ -4,7 +4,7 @@
 //   * yt-dlp: downloads for platforms video2agent can't fetch itself (Xiaohongshu, generic sites)
 // Every function returns a plain JSON-able object; callers (MCP server, dsh plugin) only format it.
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import * as OpenCC from 'opencc-js';
@@ -15,6 +15,8 @@ export const DEFAULTS = {
   cacheDir: path.join(os.homedir(), '.dsh-media-mcp'),
   cookies: {},                    // { bilibili: 'C:/.../bili.txt', douyin: ..., xiaohongshu: ... } Netscape cookie files
   xhsMinIntervalSec: 30,          // Xiaohongshu rate guard: min seconds between two downloads
+  xhsCdp: '',                     // Optional logged-in Chromium CDP endpoint (e.g. http://127.0.0.1:9222) for XHS fallback
+  xhsMaxComments: 15,             // Max top-level comments to include for XHS notes
   maxHeight: 720,                 // download quality cap
   ingestTimeoutMin: 40,
   maxChars: 8000,                 // per tool result budget (keeps agent context small)
@@ -28,6 +30,8 @@ export function config(overrides = {}) {
   if (env.MEDIA_MCP_YTDLP) c.ytdlp = env.MEDIA_MCP_YTDLP;
   if (env.MEDIA_MCP_CACHE) c.cacheDir = env.MEDIA_MCP_CACHE;
   if (env.MEDIA_MCP_T2S) c.t2s = !/^(0|false|no|off)$/i.test(env.MEDIA_MCP_T2S);
+  if (env.MEDIA_MCP_XHS_CDP) c.xhsCdp = env.MEDIA_MCP_XHS_CDP;
+  if (env.MEDIA_MCP_XHS_MAX_COMMENTS) c.xhsMaxComments = Math.max(0, Number(env.MEDIA_MCP_XHS_MAX_COMMENTS) || 0);
   for (const p of ['bilibili', 'douyin', 'xiaohongshu']) {
     const v = env[`MEDIA_MCP_COOKIES_${p.toUpperCase()}`];
     if (v) c.cookies = { ...c.cookies, [p]: v };
@@ -40,7 +44,7 @@ export function platformOf(url) {
   const u = String(url).toLowerCase();
   if (/bilibili\.com|b23\.tv/.test(u)) return 'bilibili';
   if (/douyin\.com|iesdouyin\.com/.test(u)) return 'douyin';
-  if (/xiaohongshu\.com|xhslink.(com|cn)|rednote\.com/.test(u)) return 'xiaohongshu';
+  if (/xiaohongshu\.com|xhslink\.(com|cn)|rednote\.com/.test(u)) return 'xiaohongshu';
   if (/^https?:\/\//.test(u)) return 'other';
   return 'local';
 }
@@ -81,9 +85,14 @@ async function v2a(c, args, opts) {
   return parseJson(r.stdout) ?? { ok: false, error: { code: 'E_V2A', message: (r.stderr || r.stdout).trim().slice(-800) } };
 }
 
-// ---- small persistent state: url → video_id cache, xhs rate guard
+// ---- small persistent state: url → video_id / note_id cache, xhs rate guard
 function stateFile(c) { mkdirSync(c.cacheDir, { recursive: true }); return path.join(c.cacheDir, 'state.json'); }
-function loadState(c) { try { return JSON.parse(readFileSync(stateFile(c), 'utf8')); } catch { return { urls: {}, lastXhs: 0 }; } }
+function loadState(c) {
+  try {
+    const s = JSON.parse(readFileSync(stateFile(c), 'utf8'));
+    return { urls: {}, notes: {}, lastXhs: 0, ...s };
+  } catch { return { urls: {}, notes: {}, lastXhs: 0 }; }
+}
 function saveState(c, s) { writeFileSync(stateFile(c), JSON.stringify(s, null, 1)); }
 
 let xhsChain = Promise.resolve();   // serialize Xiaohongshu downloads inside one process
@@ -114,7 +123,7 @@ async function ytdlpDownload(c, url, platform) {
     const msg = r.stderr.trim().split('\n').filter((l) => /ERROR/.test(l)).join('\n') || r.stderr.trim().slice(-600);
     const imageOnly = /no video formats|No video formats found/i.test(msg);
     return { ok: false, error: { code: imageOnly ? 'E_NOT_VIDEO' : 'E_DOWNLOAD', message: msg,
-      remedy: imageOnly ? 'This post has no video (image/text note). Image notes are not supported yet.' : `Try a cookie file for ${platform} (MEDIA_MCP_COOKIES_${platform.toUpperCase()}).` } };
+      remedy: imageOnly ? 'This post has no video (image/text note). For Xiaohongshu notes, use media_note with the full share link (including xsec_token), or set MEDIA_MCP_COOKIES_XIAOHONGSHU / MEDIA_MCP_XHS_CDP.' : `Try a cookie file for ${platform} (MEDIA_MCP_COOKIES_${platform.toUpperCase()}).` } };
   }
   const lines = r.stdout.trim().split(/\r?\n/);
   // --print order: title is printed before download, filepath after move
@@ -123,7 +132,7 @@ async function ytdlpDownload(c, url, platform) {
 }
 
 let _t2s;
-const SKIP_KEYS = /^(path|file|files|images|source|url|uri|resolved|video_id|id|frame|sheet)$/i;
+const SKIP_KEYS = /^(path|file|files|images|source|url|uri|resolved|video_id|note_id|id|frame|sheet)$/i;
 // Deep-convert user-facing text to Simplified Chinese; paths/ids/urls are left untouched.
 export function simp(c, v, key = '') {
   if (!c.t2s || SKIP_KEYS.test(key)) return v;
@@ -140,46 +149,224 @@ function clip(obj, maxChars) {
 
 const MOBILE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148';
 
-/** Xiaohongshu note via its public mobile share page. Image notes → markdown + downloaded images. */
-export async function xhsNote(c, url) {
+function extractXhsNoteId(url) {
+  return String(url || '').match(/\/(?:item|explore|discovery\/item)\/([0-9a-f]{16,32})/i)?.[1] ?? null;
+}
+
+/** Parse __INITIAL_STATE__ from Xiaohongshu / RedNote mobile or desktop HTML. */
+export function parseXhsState(html) {
+  const m = String(html || '').match(/__INITIAL_STATE__\s*=\s*(.*?)<\/script>/s);
+  if (!m) return null;
+  try {
+    const cleaned = m[1].trim().replace(/;\s*$/, '')
+      .replace(/:\s*undefined\b/g, ':null')
+      .replace(/,\s*undefined\b/g, ',null')
+      .replace(/\[\s*undefined\b/g, '[null');
+    const s = JSON.parse(cleaned);
+    const mobileNote = s.noteData?.data?.noteData;
+    if (mobileNote && typeof mobileNote === 'object' && (mobileNote.noteId || mobileNote.title || mobileNote.desc || mobileNote.imageList?.length)) {
+      return { note: mobileNote, comments: s.noteData?.data?.commentData?.comments ?? [] };
+    }
+    const mapEntry = Object.values(s.note?.noteDetailMap ?? {}).find((v) => v?.note && (v.note.noteId || v.note.title || v.note.desc || v.note.imageList?.length));
+    if (mapEntry) return { note: mapEntry.note, comments: mapEntry.comments?.list ?? [] };
+    return null;
+  } catch { return null; }
+}
+
+/** Normalize Xiaohongshu comment list (both mobile commentData and desktop noteDetailMap formats). */
+export function formatXhsComments(rawComments, maxComments = 15, maxReplies = 3) {
+  if (!Array.isArray(rawComments) || maxComments <= 0) return [];
+  const out = [];
+  for (const cm of rawComments.slice(0, maxComments)) {
+    const text = String(cm?.content ?? '').trim();
+    if (!text) continue;
+    const item = {
+      user: cm.userInfo?.nickname ?? cm.userInfo?.nickName ?? cm.user?.nickname ?? cm.user?.nickName ?? undefined,
+      text,
+      likes: Number(cm.likeCount) > 0 ? cm.likeCount : (cm.likeViewCount ?? cm.likeCount ?? undefined),
+      ip: cm.ipLocation || undefined,
+    };
+    const subs = Array.isArray(cm.subComments) ? cm.subComments.slice(0, maxReplies) : [];
+    if (subs.length) {
+      item.replies = subs.map((r) => ({
+        user: r.userInfo?.nickname ?? r.userInfo?.nickName ?? r.user?.nickname ?? r.user?.nickName ?? undefined,
+        text: String(r.content ?? '').trim(),
+        likes: Number(r.likeCount) > 0 ? r.likeCount : (r.likeViewCount ?? r.likeCount ?? undefined),
+      })).filter((r) => r.text);
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+function imgExtFromHeaders(contentType, src) {
+  if (/webp/i.test(contentType || '') || /\.webp(\?|$)/i.test(src)) return 'webp';
+  if (/png/i.test(contentType || '') || /\.png(\?|$)/i.test(src)) return 'png';
+  return 'jpg';
+}
+
+function readCachedNote(c, noteId, { includeComments = true, maxComments = c.xhsMaxComments } = {}) {
+  const dir = path.join(c.cacheDir, 'notes', `xhs_${noteId}`);
+  const metaFile = path.join(dir, 'note.json');
+  if (!existsSync(metaFile)) return null;
+  try {
+    const n = JSON.parse(readFileSync(metaFile, 'utf8'));
+    const out = { ...n, cached: true };
+    if (!includeComments) delete out.comments;
+    else if (Array.isArray(out.comments)) out.comments = out.comments.slice(0, maxComments);
+    return clip(simp(c, out), c.maxChars);
+  } catch { return null; }
+}
+
+/** Optional fallback: read a Xiaohongshu note from a logged-in Chromium CDP endpoint (e.g. http://127.0.0.1:9222). */
+async function xhsNoteFromCdp(cdpBase, url) {
+  const base = String(cdpBase).replace(/\/+$/, '');
+  const listRes = await fetch(`${base}/json/list`, { signal: AbortSignal.timeout(5000) });
+  if (!listRes.ok) throw new Error(`CDP unreachable at ${base}`);
+  const tabs = await listRes.json();
+  const targetId = extractXhsNoteId(url);
+  let tab = targetId ? tabs.find((t) => t.type === 'page' && String(t.url || '').includes(targetId)) : null;
+  const created = !tab;
+  if (!tab) {
+    tab = await (await fetch(`${base}/json/new?${encodeURIComponent(url)}`, { method: 'PUT', signal: AbortSignal.timeout(10_000) })).json();
+  }
+  const ws = new WebSocket(tab.webSocketDebuggerUrl);
+  await new Promise((res, rej) => {
+    const t = setTimeout(() => rej(new Error('CDP websocket open timeout')), 5000);
+    ws.addEventListener('open', () => { clearTimeout(t); res(); }, { once: true });
+    ws.addEventListener('error', (e) => { clearTimeout(t); rej(e); }, { once: true });
+  });
+  let seq = 1;
+  const call = (method, params = {}) => new Promise((res, rej) => {
+    const id = seq++;
+    const fn = (ev) => {
+      const d = JSON.parse(ev.data);
+      if (d.id === id) { ws.removeEventListener('message', fn); d.error ? rej(new Error(d.error.message)) : res(d.result); }
+    };
+    ws.addEventListener('message', fn);
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+  try {
+    await call('Runtime.enable');
+    const deadline = Date.now() + (created ? 15_000 : 3000);
+    while (Date.now() < deadline) {
+      const r = await call('Runtime.evaluate', {
+        expression: `(() => {
+          const st = window.__INITIAL_STATE__;
+          const map = st?.note?.noteDetailMap || {};
+          const id = ${JSON.stringify(targetId)};
+          const entry = (id && map[id]?.note) ? map[id] : Object.values(map).find(v => v?.note && (v.note.noteId || v.note.title || v.note.desc));
+          if (entry?.note) return { href: location.href, note: entry.note, comments: entry.comments?.list || [] };
+          const mn = st?.noteData?.data?.noteData;
+          if (mn && (mn.noteId || mn.title || mn.desc)) return { href: location.href, note: mn, comments: st?.noteData?.data?.commentData?.comments || [] };
+          return null;
+        })()`,
+        returnByValue: true,
+      }).catch(() => null);
+      if (r?.result?.value?.note) return r.result.value;
+      await new Promise((res) => setTimeout(res, 1000));
+    }
+    return null;
+  } finally {
+    ws.close();
+    if (created && tab?.id) await fetch(`${base}/json/close/${tab.id}`).catch(() => {});
+  }
+}
+
+/** Xiaohongshu note reader: mobile public SSR page first, optional logged-in CDP fallback. Saves markdown, JSON metadata, and images. */
+export async function xhsNote(c, input, { force = false, comments = true, maxComments = c.xhsMaxComments } = {}) {
+  const url = extractUrl(input);
+  const st = loadState(c);
+  if (!force) {
+    const cachedId = st.notes[url] ?? extractXhsNoteId(url);
+    if (cachedId) {
+      const hit = readCachedNote(c, cachedId, { includeComments: comments, maxComments });
+      if (hit) return hit;
+    }
+  }
+
   await xhsGuard(c);
   const headers = { 'user-agent': MOBILE_UA, 'accept-language': 'zh-CN,zh;q=0.9' };
   if (c.cookies.xiaohongshu) headers.cookie = netscapeToHeader(c.cookies.xiaohongshu);
-  let res;
-  try { res = await fetch(url, { headers, redirect: 'follow', signal: AbortSignal.timeout(30_000) }); }
-  catch (e) { return { ok: false, error: { code: 'E_FETCH', message: String(e?.message || e) } }; }
-  const resolved = res.url;
-  const html = await res.text();
-  const m = html.match(/__INITIAL_STATE__\s*=\s*(.*?)<\/script>/s);
-  let n;
+  let resolved = url;
+  let parsed = null;
+  let fetchErr = null;
   try {
-    const s = JSON.parse(m[1].replace(/:undefined/g, ':null'));
-    n = s.noteData?.data?.noteData ?? Object.values(s.note?.noteDetailMap ?? {})[0]?.note;
-  } catch { /* no state */ }
-  if (!n) return { ok: false, resolved, error: { code: 'E_XHS_PARSE', message: 'note data not found on the page (deleted, private, or login required)', remedy: 'Set MEDIA_MCP_COOKIES_XIAOHONGSHU' } };
-  if (n.type === 'video') return { ok: true, kind: 'video', resolved };
-  const id = n.noteId ?? resolved.match(/item\/([0-9a-f]+)/)?.[1] ?? String(Date.now());
+    const res = await fetch(url, { headers, redirect: 'follow', signal: AbortSignal.timeout(30_000) });
+    resolved = res.url;
+    const html = await res.text();
+    parsed = parseXhsState(html);
+  } catch (e) { fetchErr = String(e?.message || e); }
+
+  if (!parsed && c.xhsCdp) {
+    try {
+      const cdpRes = await xhsNoteFromCdp(c.xhsCdp, url);
+      if (cdpRes?.note) { parsed = { note: cdpRes.note, comments: cdpRes.comments }; resolved = cdpRes.href || resolved; }
+    } catch { /* fall through to error */ }
+  }
+
+  if (!parsed) {
+    if (fetchErr && !c.xhsCdp) return { ok: false, error: { code: 'E_FETCH', message: fetchErr } };
+    const authBlocked = /\/404\/sec_|\/login/i.test(resolved);
+    return { ok: false, resolved, error: {
+      code: authBlocked ? 'E_XHS_AUTH' : 'E_XHS_PARSE',
+      message: authBlocked
+        ? 'Xiaohongshu blocked anonymous access (missing/expired xsec_token or login required)'
+        : 'note data not found on the page (deleted, private, or login required)',
+      remedy: 'Use the full share link including xsec_token, set MEDIA_MCP_COOKIES_XIAOHONGSHU, or set MEDIA_MCP_XHS_CDP to a logged-in Chromium debug endpoint.',
+    } };
+  }
+
+  const { note: n, comments: rawComments } = parsed;
+  const parsedComments = formatXhsComments(rawComments, Math.max(0, Number(maxComments ?? c.xhsMaxComments) || 0));
+  if (n.type === 'video') {
+    const out = { ok: true, kind: 'video', platform: 'xiaohongshu', resolved, title: n.title, author: n.user?.nickname ?? n.user?.nickName, desc: n.desc };
+    if (comments && parsedComments.length) out.comments = parsedComments;
+    return simp(c, out);
+  }
+
+  const id = String(n.noteId ?? extractXhsNoteId(resolved) ?? extractXhsNoteId(url) ?? Date.now());
   const dir = path.join(c.cacheDir, 'notes', `xhs_${id}`);
   mkdirSync(dir, { recursive: true });
   const images = [];
   for (const [i, im] of (n.imageList ?? []).entries()) {
-    const src = (im.urlDefault ?? im.url ?? im.infoList?.at(-1)?.url ?? '').replace(/^http:/, 'https:');
+    const rawInfo = im.infoList ?? im.info_list ?? [];
+    const src = String(im.urlDefault ?? im.url_default ?? im.url ?? rawInfo.at(-1)?.url ?? '').replace(/^http:/, 'https:');
     if (!src) continue;
-    const file = path.join(dir, `${String(i + 1).padStart(2, '0')}.jpg`);
-    if (!existsSync(file)) {
-      try {
-        const r = await fetch(src, { headers: { 'user-agent': MOBILE_UA, referer: 'https://www.xiaohongshu.com/' }, signal: AbortSignal.timeout(30_000) });
-        if (r.ok) writeFileSync(file, Buffer.from(await r.arrayBuffer()));
-      } catch { /* skip image */ }
-    }
-    if (existsSync(file)) images.push(file);
+    const existing = ['jpg', 'webp', 'png'].map((ext) => path.join(dir, `${String(i + 1).padStart(2, '0')}.${ext}`)).find((p) => existsSync(p));
+    if (existing) { images.push(existing); continue; }
+    try {
+      const r = await fetch(src, { headers: { 'user-agent': MOBILE_UA, referer: 'https://www.xiaohongshu.com/' }, signal: AbortSignal.timeout(30_000) });
+      if (r.ok) {
+        const ext = imgExtFromHeaders(r.headers.get('content-type'), src);
+        const file = path.join(dir, `${String(i + 1).padStart(2, '0')}.${ext}`);
+        writeFileSync(file, Buffer.from(await r.arrayBuffer()));
+        images.push(file);
+      }
+    } catch { /* skip image */ }
   }
   const tags = (n.tagList ?? []).map((t) => t.name).filter(Boolean);
-  const out = { ok: true, kind: 'note', platform: 'xiaohongshu', note_id: id, url: resolved, title: n.title, author: n.user?.nickname ?? n.user?.nickName,
-    desc: n.desc, tags, likes: n.interactInfo?.likedCount, collects: n.interactInfo?.collectedCount, comments: n.interactInfo?.commentCount,
-    images, hint: 'Text-heavy posts often put details in the images — open the image paths to read them.' };
-  writeFileSync(path.join(dir, 'note.md'), `# ${out.title ?? ''}\n\n> ${out.author ?? ''} · ${resolved}\n\n${out.desc ?? ''}\n\n${images.map((f) => `![](${path.basename(f)})`).join('\n')}\n`);
-  return clip(out, c.maxChars);
+  const meta = {
+    ok: true, kind: 'note', platform: 'xiaohongshu', note_id: id, url: resolved,
+    title: n.title, author: n.user?.nickname ?? n.user?.nickName,
+    desc: n.desc, tags,
+    likes: n.interactInfo?.likedCount, collects: n.interactInfo?.collectedCount, comments_count: n.interactInfo?.commentCount,
+    comments: parsedComments,
+    images,
+    hint: 'Text-heavy posts often put details in the images — open the image paths to read them.',
+  };
+  writeFileSync(path.join(dir, 'note.json'), JSON.stringify(meta, null, 2));
+  const cmtMd = parsedComments.length
+    ? `\n## 热门评论\n\n${parsedComments.map((cm) => `- **${cm.user ?? '匿名'}**${cm.likes ? ` (👍${cm.likes})` : ''}: ${cm.text}${cm.replies?.length ? `\n${cm.replies.map((r) => `  - **${r.user ?? '匿名'}**: ${r.text}`).join('\n')}` : ''}`).join('\n')}\n`
+    : '';
+  writeFileSync(path.join(dir, 'note.md'), `# ${meta.title ?? ''}\n\n> ${meta.author ?? ''} · ${resolved}\n\n${meta.desc ?? ''}\n${cmtMd}\n${images.map((f) => `![](${path.basename(f)})`).join('\n')}\n`);
+  st.notes[url] = id;
+  if (resolved !== url) st.notes[resolved] = id;
+  saveState(c, st);
+
+  const out = { ...meta, cached: false };
+  if (!comments) delete out.comments;
+  return clip(simp(c, out), c.maxChars);
 }
 
 function netscapeToHeader(file) {
@@ -201,8 +388,8 @@ export async function ingest(c, input, { force = false, digestChars = 4000 } = {
   if (c.cookies[platform]) extra.push('--cookies', c.cookies[platform]);
   let dlUrl = url;
   if (platform === 'xiaohongshu') {
-    // image/text notes are read straight from the page; video notes continue to yt-dlp with the resolved URL
-    const note = await xhsNote(c, url);
+    // image/text notes are read straight from the page (cached); video notes continue to yt-dlp with the resolved URL
+    const note = await xhsNote(c, url, { force });
     if (note.ok && note.kind === 'note') return note;
     if (note.resolved) dlUrl = note.resolved;
   }
@@ -259,20 +446,52 @@ export async function search(c, query, { videoId, limit = 8 } = {}) {
   return clip(simp(c, await v2a(c, a)), c.maxChars);
 }
 
-export async function list(c) { return clip(simp(c, await v2a(c, ['list'])), c.maxChars); }
+function listCachedNotes(c) {
+  const dir = path.join(c.cacheDir, 'notes');
+  if (!existsSync(dir)) return [];
+  const out = [];
+  for (const name of readdirSync(dir)) {
+    const sub = path.join(dir, name);
+    const metaFile = path.join(sub, 'note.json');
+    if (existsSync(metaFile)) {
+      try {
+        const m = JSON.parse(readFileSync(metaFile, 'utf8'));
+        out.push({ note_id: m.note_id ?? name, platform: m.platform ?? 'xiaohongshu', title: m.title, author: m.author, images: m.images?.length ?? 0, url: m.url });
+        continue;
+      } catch { /* fall through to note.md */ }
+    }
+    const mdFile = path.join(sub, 'note.md');
+    if (existsSync(mdFile)) {
+      const first = readFileSync(mdFile, 'utf8').split(/\r?\n/, 1)[0].replace(/^#\s*/, '').trim();
+      out.push({ note_id: name.replace(/^xhs_/, ''), platform: 'xiaohongshu', title: first || name, images: readdirSync(sub).filter((f) => /\.(jpg|jpeg|png|webp)$/i.test(f)).length });
+    }
+  }
+  return out;
+}
+
+export async function list(c) {
+  const notes = listCachedNotes(c);
+  const res = await v2a(c, ['list']);
+  if (!res.ok) return notes.length ? clip(simp(c, { ok: true, videos: [], notes, video_list_error: res.error }), c.maxChars) : res;
+  return clip(simp(c, notes.length ? { ...res, notes } : res), c.maxChars);
+}
 
 export async function doctor(c) {
   const [v, y] = await Promise.all([run(c.video2agent, ['--version']), run(c.ytdlp, ['--version'])]);
   return { ok: v.code === 0 && y.code === 0, video2agent: v.code === 0 ? v.stdout.trim() : 'missing (pip install video2agent)',
     ytdlp: y.code === 0 ? y.stdout.trim() : 'missing (pip install -U yt-dlp)', cacheDir: c.cacheDir,
+    xhsCdp: c.xhsCdp || 'unset',
     cookies: Object.fromEntries(Object.entries(c.cookies).map(([k, f]) => [k, existsSync(f) ? 'set' : `missing file ${f}`])) };
 }
 
 // ---- tool table shared by the MCP server and the dsh plugin
 export const TOOLS = [
-  { name: 'media_ingest', description: 'Watch a video from Bilibili, Douyin, Xiaohongshu (RedNote) or any yt-dlp site: download, transcribe (platform subtitles first, local Whisper otherwise) and index it. Accepts a URL or raw share text. Returns video_id plus a digest (title, duration, chapters, transcript excerpt). Slow on first call (minutes); repeated URLs are cached.',
+  { name: 'media_ingest', description: 'Watch a video or read a Xiaohongshu post from Bilibili, Douyin, Xiaohongshu (RedNote) or any yt-dlp site: for videos, download, transcribe (platform subtitles first, local Whisper otherwise) and index it; for Xiaohongshu image/text notes, extract text, tags, comments and images. Accepts a URL or raw share text. Repeated URLs are cached.',
     inputSchema: { type: 'object', properties: { url: { type: 'string', description: 'URL or share text containing one' }, force: { type: 'boolean', description: 're-download and re-index' } }, required: ['url'] },
     call: (c, a) => ingest(c, a.url, { force: !!a.force }) },
+  { name: 'media_note', description: 'Read a Xiaohongshu (RedNote) image/text post: extracts title, author, full body text, tags, likes/collects, top comments (with replies) and downloads all images locally. Accepts a URL or raw share text (including xhslink.cn). Cached per URL. Optionally falls back to a logged-in Chromium CDP endpoint if MEDIA_MCP_XHS_CDP is configured.',
+    inputSchema: { type: 'object', properties: { url: { type: 'string', description: 'Xiaohongshu URL or share text containing one' }, force: { type: 'boolean', description: 'bypass cache and re-fetch' }, comments: { type: 'boolean', description: 'include top comments (default true)' }, max_comments: { type: 'number', description: 'max top-level comments (default 15)' } }, required: ['url'] },
+    call: (c, a) => xhsNote(c, a.url, { force: !!a.force, comments: a.comments !== false, maxComments: a.max_comments }) },
   { name: 'media_transcript', description: 'Timestamped transcript of an ingested video, optionally a time range (seconds or HH:MM:SS). Use next_start_ms from the result to page.',
     inputSchema: { type: 'object', properties: { video_id: { type: 'string' }, start: { type: 'string' }, end: { type: 'string' }, max_chars: { type: 'number' } }, required: ['video_id'] },
     call: (c, a) => transcript(c, a.video_id, { start: a.start, end: a.end, maxChars: a.max_chars }) },

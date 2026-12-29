@@ -24,11 +24,12 @@ Run the `media_doctor` tool to check.
 ## Tools
 | Tool | What it does |
 |---|---|
-| `media_ingest(url, force?)` | Download + transcribe + index. Accepts raw share text. Returns `video_id`, title, duration, chapters, first ~4000 chars of transcript. Cached per URL. |
+| `media_ingest(url, force?)` | Download + transcribe + index a video (or auto-read a Xiaohongshu image/text note). Accepts raw share text. Cached per URL. |
+| `media_note(url, force?, comments?, max_comments?)` | Read a Xiaohongshu (RedNote) post: title, author, body text, tags, stats, top comments (with replies), and downloaded images. Cached per URL. |
 | `media_transcript(video_id, start?, end?, max_chars?)` | Timestamped transcript range; page with `next_start_ms`. |
 | `media_frames(video_id, at? \| start,end? , sheet?)` | Frame images → local paths for the agent to open. |
 | `media_search(query, video_id?)` | Timecoded hits in speech / on-screen text. |
-| `media_list()` / `media_doctor()` | Library listing / installation check. |
+| `media_list()` / `media_doctor()` | Library listing (videos + cached notes) / installation check. |
 
 Every result is capped at ~8 KB so it never floods the agent's context.
 
@@ -42,6 +43,8 @@ Environment variables (MCP) or plugin config (dsh):
 | `MEDIA_MCP_CACHE` | `cacheDir` | `~/.dsh-media-mcp` |
 | `MEDIA_MCP_COOKIES_BILIBILI` / `_DOUYIN` / `_XIAOHONGSHU` | `cookiesBilibili` … | — (Netscape cookie files) |
 | — | `xhsMinIntervalSec` | `30` |
+| `MEDIA_MCP_XHS_CDP` | `xhsCdp` | — (optional logged-in Chromium CDP URL, e.g. `http://127.0.0.1:9222`, used as fallback when Xiaohongshu blocks anonymous fetch) |
+| `MEDIA_MCP_XHS_MAX_COMMENTS` | `xhsMaxComments` | `15` |
 | `MEDIA_MCP_T2S` (`0` to disable) | `t2s` | on — Chinese text converted to Simplified with OpenCC (Whisper mixes in Traditional) |
 
 **Bilibili** often answers anonymous downloads with HTTP 412/567; give a logged-in cookie file (or run `video2agent biliauth`).
@@ -52,7 +55,8 @@ Transcription runs inside video2agent (faster-whisper). To route it through your
 `video2agent.text.transcribe_with_faster_whisper` with a Python import hook or point `MEDIA_MCP_VIDEO2AGENT` at a wrapper script.
 
 ## Limits
-- Xiaohongshu image/text notes are returned as text + downloaded images (`kind: "note"`); Douyin image notes are not supported yet.
+- Xiaohongshu image/text notes work anonymously via share links containing `xsec_token` (`media_note` or `media_ingest`), returning body text, tags, top comments, and downloaded images (`kind: "note"`). Bare `/explore/<id>` links without `xsec_token` require either `MEDIA_MCP_COOKIES_XIAOHONGSHU` or `MEDIA_MCP_XHS_CDP`.
+- Douyin image notes are not supported yet.
 - Live streams are not supported.
 - Respect each platform's terms of service; this tool is for personal research and accessibility.
 
